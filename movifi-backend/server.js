@@ -79,6 +79,19 @@ function textoDeConversacion(data) {
 
 const GRADOS = ['Regular 90', 'Premium 95', 'Premium 97', 'Diésel', 'GLP', 'GNV'];
 
+// modelos de respaldo en orden de preferencia
+const MODELOS_IA = (process.env.OPENROUTER_MODELS || 'nvidia/nemotron-3-ultra-550b-a55b:free,nvidia/nemotron-3.5-super-vl:free,google/gemma-4-31b-it:free')
+  .split(',').map((m) => m.trim()).filter(Boolean).slice(0, 3);
+
+// chat del copiloto y redaccion del aviso diario
+function pedirIA(cuerpo) {
+  return fetch('https://openrouter.ai/api/v1/chat/completions', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${process.env.OPENROUTER_API_KEY}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ models: MODELOS_IA, reasoning: { enabled: false }, ...cuerpo })
+  });
+}
+
 // consulta a Mistral con su tool web_search y devuelve el JSON que respondio
 async function consultarWebJson(pregunta) {
   const r = await fetch('https://api.mistral.ai/v1/conversations', {
@@ -555,21 +568,16 @@ async function hechosCopiloto(v) {
 
 async function redactarConsejo(alertas) {
   const hechos = alertas.slice(0, 4).map((a) => `- ${a.texto}`).join('\n');
-  const r = await fetch('https://api.mistral.ai/v1/chat/completions', {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${process.env.MISTRAL_API_KEY}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      model: process.env.MISTRAL_CHAT_MODEL || 'mistral-small-latest',
-      max_tokens: 160,
-      messages: [
-        { role: 'system', content: 'Eres el mecanico y amigo del usuario. Con los hechos dados escribe un aviso de MAXIMO 2 frases cortas (40 palabras), cercano y directo, en segunda persona. Usa SOLO esos hechos: no agregues cifras, plazos, multas, leyes ni consejos que no esten escritos. Montos como S/ 50. Texto plano, sin asteriscos, emojis ni saludos.' },
-        { role: 'user', content: hechos }
-      ]
-    })
+  const r = await pedirIA({
+    max_tokens: 160,
+    messages: [
+      { role: 'system', content: 'Eres el mecanico y amigo del usuario. Con los hechos dados escribe un aviso de MAXIMO 2 frases cortas (40 palabras), cercano y directo, en segunda persona. Usa SOLO esos hechos: no agregues cifras, plazos, multas, leyes ni consejos que no esten escritos. Montos como S/ 50. Texto plano, sin asteriscos, emojis ni saludos.' },
+      { role: 'user', content: hechos }
+    ]
   });
   const data = await r.json();
   const crudo = data.choices?.[0]?.message?.content?.trim();
-  if (!r.ok || !crudo) throw new Error(`Mistral ${r.status}`);
+  if (!r.ok || !crudo) throw new Error(`IA ${r.status} ${data.error?.message || 'sin texto'}`);
   const texto = crudo.replace(/[*_`#]/g, '').replace(/\s+/g, ' ').trim().slice(0, 400);
   // la IA solo redacta: si agrega cifras que no estaban en los hechos o habla de multas/leyes, se descarta
   const normal = (n) => String(Number(n.replace(',', '.')));
@@ -1024,21 +1032,23 @@ app.post('/vehiculos/:id/chat', auth, async (req, res) => {
     { role: 'user', content: req.body.mensaje }
   ];
   for (let i = 0; i < 5; i++) {
-    const r = await fetch('https://api.mistral.ai/v1/chat/completions', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${process.env.MISTRAL_API_KEY}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: process.env.MISTRAL_CHAT_MODEL || 'mistral-small-latest', messages: mensajes, tools: toolsDefs, tool_choice: 'auto' })
-    });
+    const r = await pedirIA({ messages: mensajes, tools: toolsDefs, tool_choice: 'auto' });
     const data = await r.json();
-    if (!data.choices?.length) {
-      console.error('Mistral chat sin respuesta:', r.status, JSON.stringify(data).slice(0, 600));
+    const msg = data.choices?.[0]?.message;
+    if (!msg?.content && !msg?.tool_calls?.length) {
+      console.error('IA chat sin respuesta:', r.status, JSON.stringify(data).slice(0, 600));
       return res.status(r.status === 429 ? 429 : 502).json({ error: 'la IA no respondio' });
     }
-    const msg = data.choices[0].message;
-    if (!msg.tool_calls) return res.json({ respuesta: msg.content });
+    // el chat muestra texto plano y se quitan las marcas markdown
+    if (!msg.tool_calls?.length) return res.json({ respuesta: msg.content.replace(/\*\*|`|^#+ /gm, '').trim() });
     mensajes.push(msg);
     for (const tc of msg.tool_calls) {
-      const args = JSON.parse(tc.function.arguments || '{}');
+      let args = {};
+      try {
+        args = JSON.parse(tc.function.arguments || '{}') || {};
+      } catch (e) {
+        console.error('IA argumentos invalidos:', tc.function.name);
+      }
       const resultado = await ejecutarTool(tc.function.name, args, v);
       mensajes.push({ role: 'tool', tool_call_id: tc.id, name: tc.function.name, content: JSON.stringify(resultado) });
     }
